@@ -1,8 +1,8 @@
 ﻿using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
-using IOPath = System.IO.Path;
 using System.IO;
+using IOPath = System.IO.Path;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
@@ -23,6 +23,9 @@ namespace VisualiseurOpusA3
         private string currentScreenId = "";
         private Dictionary<string, bool> toggleStates = new();
         private Dictionary<string, string> memory = new();
+
+        // Zones globales définies dans resources/application
+        private Dictionary<string, Dictionary<string, string>> globalZones = new();
 
         // ── E/S matérielles (simulées) ─────────────────────────────────────
         private bool[] auxOutputs = new bool[6];
@@ -163,6 +166,9 @@ namespace VisualiseurOpusA3
                 LogMessage($"→ {n} images PNG");
             }
 
+            // Charger les définitions globales depuis resources/application
+            LoadApplicationFile();
+
             // Démarrer sur l'écran 1 (screen 0 est un init virtuel)
             string start = screens.ContainsKey("1") ? "1"
                          : screens.ContainsKey("0") ? "0"
@@ -176,6 +182,49 @@ namespace VisualiseurOpusA3
 
             UpdateSystemState();
             LogMessage($"✓ {screens.Count} écrans chargés");
+        }
+
+        private void LoadApplicationFile()
+        {
+            globalZones.Clear();
+            string appFile = IOPath.Combine(resourcesPath, "application");
+            if (!File.Exists(appFile)) { LogMessage("⚠ Fichier application non trouvé"); return; }
+
+            var cfg = ParseScreen(appFile);
+            foreach (var kv in cfg.Zones)
+            {
+                string key = kv.Key;
+                // Normaliser: enlever préfixe "zone:" pour lookup uniforme
+                string zoneName = kv.Value.GetValueOrDefault("_name", key);
+                globalZones[zoneName] = kv.Value;
+                // Aussi stocker avec clé brute
+                globalZones[key] = kv.Value;
+            }
+            LogMessage($"→ {globalZones.Count / 2} définitions globales chargées");
+        }
+
+        /// <summary>
+        /// Fusionne les propriétés d'une zone locale avec sa définition globale.
+        /// Les valeurs locales ont priorité.
+        /// </summary>
+        private Dictionary<string, string> MergeWithGlobal(Dictionary<string, string> local)
+        {
+            string zoneName = local.GetValueOrDefault("_name", "");
+            string sectionKey = local.GetValueOrDefault("_section", "");
+
+            Dictionary<string, string> global = null;
+            if (!string.IsNullOrEmpty(zoneName) && globalZones.TryGetValue(zoneName, out var g1))
+                global = g1;
+            else if (!string.IsNullOrEmpty(sectionKey) && globalZones.TryGetValue(sectionKey, out var g2))
+                global = g2;
+
+            if (global == null) return local;
+
+            // Créer un nouveau dict: global d'abord, puis local par-dessus
+            var merged = new Dictionary<string, string>(global);
+            foreach (var kv in local)
+                merged[kv.Key] = kv.Value; // local écrase global
+            return merged;
         }
 
         // ══════════════════════════════════════════════════════════════════
@@ -316,9 +365,12 @@ namespace VisualiseurOpusA3
                 if (section.StartsWith("event:")) continue;
 
                 string type = zone.GetValueOrDefault("type", "");
-                string pos = zone.GetValueOrDefault("pos", "");
 
-                // Screen-only zones et virtuels sans pos → pas de rendu canvas
+                // Fusionner avec global pour vérifier si une pos existe
+                var merged = MergeWithGlobal(zone);
+                string pos = merged.GetValueOrDefault("pos", "");
+
+                // Screen-only, events, virtuels sans pos → pas de rendu canvas
                 if (type == "Screen" || string.IsNullOrEmpty(pos)) continue;
 
                 try { RenderZone(zone); rendered++; }
@@ -371,6 +423,9 @@ namespace VisualiseurOpusA3
 
         private void RenderZone(Dictionary<string, string> zone)
         {
+            // Fusionner avec définitions globales (application) — local prime
+            zone = MergeWithGlobal(zone);
+
             string zoneName = zone.GetValueOrDefault("_name", "?");
             string type = zone.GetValueOrDefault("type", "Image");
             string posStr = zone.GetValueOrDefault("pos", "");
@@ -378,8 +433,11 @@ namespace VisualiseurOpusA3
 
             var (x, y) = ParseCoord(posStr);
             var (w, h) = ParseCoord(sizeStr);
-            if (w <= 0) w = 80;
-            if (h <= 0) h = 60;
+            // Taille par défaut calculée depuis la position dans le canvas 480x272
+            if (w <= 0) w = (x <= 5) ? 80 : (480 - x);
+            if (h <= 0) h = (y == 0 || y == 68 || y == 136 || y == 204) ? 68 : (272 - y);
+            if (w < 4) w = 4;
+            if (h < 4) h = 4;
 
             FrameworkElement el = type switch
             {
@@ -400,16 +458,28 @@ namespace VisualiseurOpusA3
 
         private FrameworkElement CreateImageZone(Dictionary<string, string> zone, string zoneName, double w, double h)
         {
-            string imgName = zone.GetValueOrDefault("image:on", "")
-                .OrIfEmpty(zone.GetValueOrDefault("image", ""));
-            if (imgName == "on") imgName = zone.GetValueOrDefault("image:on", "");
+            string imgVal = zone.GetValueOrDefault("image", "");
+            string imgName = zone.GetValueOrDefault("image:on", "");
+            // image=on signifie "utiliser image:on=", pas chercher un fichier "on"
+            if (string.IsNullOrEmpty(imgName) && imgVal != "on" && imgVal != "off"
+                && imgVal != "up" && imgVal != "down" && imgVal != "usb")
+                imgName = imgVal;
 
             var grid = new Grid { Width = w, Height = h };
             grid.Tag = zone;
 
             var img = LoadImage(imgName);
-            if (img != null) { img.Stretch = Stretch.Uniform; grid.Children.Add(img); }
-            else if (!string.IsNullOrEmpty(imgName)) grid.Children.Add(MakeDebugRect(w, h, imgName));
+            if (img != null)
+            {
+                img.Width = w;
+                img.Height = h;
+                img.Stretch = Stretch.Fill;
+                grid.Children.Add(img);
+            }
+            else if (!string.IsNullOrEmpty(imgName))
+            {
+                grid.Children.Add(MakeDebugRect(w, h, imgName));
+            }
 
             // Zone texte (messages, lum info, etc.)
             if (zone.ContainsKey("message") || zone.ContainsKey("style"))
@@ -440,7 +510,11 @@ namespace VisualiseurOpusA3
             border.Tag = zone;
 
             var img = LoadImage(imgOff);
-            if (img != null) { img.Stretch = Stretch.Uniform; border.Child = img; }
+            if (img != null)
+            {
+                img.Width = w; img.Height = h; img.Stretch = Stretch.Fill;
+                border.Child = img;
+            }
             else
             {
                 border.Background = new SolidColorBrush(Color.FromRgb(60, 60, 80));
@@ -485,7 +559,11 @@ namespace VisualiseurOpusA3
             border.Tag = zone;
 
             var img = LoadImage(imgName);
-            if (img != null) { img.Stretch = Stretch.Uniform; border.Child = img; }
+            if (img != null)
+            {
+                img.Width = w; img.Height = h; img.Stretch = Stretch.Fill;
+                border.Child = img;
+            }
             else
             {
                 border.Background = new SolidColorBrush(Color.FromRgb(40, 60, 80));
@@ -602,7 +680,7 @@ namespace VisualiseurOpusA3
                 if (ledMap[fn] != null) SetLed(ledMap[fn], false);
             }
 
-            // Remplir depuis les zones left_x / right_x
+            // Mettre à jour le label et la LED selon la zone associée
             foreach (var kv in ZoneButtonMap)
             {
                 string zoneName = kv.Key;
@@ -611,15 +689,15 @@ namespace VisualiseurOpusA3
                 var zone = FindZone(screen, zoneName);
                 if (zone == null) continue;
 
+                // Label depuis le nom de l'image off
                 string imgOff = zone.GetValueOrDefault("image:off", "")
                     .OrIfEmpty(zone.GetValueOrDefault("image", ""));
-                if (imgOff == "off") imgOff = "";
-
+                if (imgOff == "off" || imgOff == "on") imgOff = "";
                 if (!string.IsNullOrEmpty(imgOff))
                     lblMap[fKey].Text = FormatLabel(imgOff);
 
+                // LED allumée = touche active sur cet écran
                 if (ledMap[fKey] != null) SetLed(ledMap[fKey], true);
-                LogMessage($"  🔘 {fKey} ← {zoneName}  [{lblMap[fKey].Text}]");
             }
         }
 
@@ -732,7 +810,13 @@ namespace VisualiseurOpusA3
                     if (!string.IsNullOrEmpty(imgName))
                     {
                         var img = LoadImage(imgName);
-                        if (img != null) { img.Stretch = Stretch.Uniform; brd.Child = img; }
+                        if (img != null)
+                        {
+                            if (!double.IsNaN(brd.Width)) img.Width = brd.Width;
+                            if (!double.IsNaN(brd.Height)) img.Height = brd.Height;
+                            img.Stretch = Stretch.Fill;
+                            brd.Child = img;
+                        }
                     }
                     else
                         brd.Visibility = isOn ? Visibility.Visible : Visibility.Collapsed;
@@ -749,11 +833,55 @@ namespace VisualiseurOpusA3
         {
             if (string.IsNullOrEmpty(actionString)) return;
             string cleaned = actionString.TrimStart('@');
-            foreach (var raw in cleaned.Split('|'))
+
+            // Découper par | en respectant les mem.store qui stockent des actions
+            // Format mem.store: "mem.store VAR @cmd1|cmd2" → VAR="@cmd1|cmd2" (tout ce qui suit le 2e token)
+            var cmds = SplitActions(cleaned);
+            foreach (var cmd in cmds)
             {
-                string cmd = raw.Trim().TrimStart('@');
-                if (!string.IsNullOrEmpty(cmd)) ExecuteOneAction(cmd);
+                string c = cmd.Trim().TrimStart('@');
+                if (!string.IsNullOrEmpty(c)) ExecuteOneAction(c);
             }
+        }
+
+        /// <summary>
+        /// Découpe une chaîne d'actions par | en protégeant les mem.store VAR @val|val...
+        /// Dans OPUS, mem.store VAR suivi d'un @ introduit une sous-chaîne d'actions
+        /// qui s'arrête au prochain | non précédé de @
+        /// En pratique: on découpe naïvement sur | mais mem.store récupère TOUT
+        /// ce qui suit jusqu'au prochain token non-action (pas de @).
+        /// Approche simple: on découpe sur | puis on recolle les fragments
+        /// qui appartiennent à un mem.store.
+        /// </summary>
+        private static List<string> SplitActions(string s)
+        {
+            var result = new List<string>();
+            var parts = s.Split('|');
+            int i = 0;
+            while (i < parts.Length)
+            {
+                string part = parts[i].Trim().TrimStart('@');
+                // mem.store VAR @actions... : les fragments suivants commençant par @
+                // font partie de la valeur stockée
+                if (part.StartsWith("mem.store "))
+                {
+                    // Collecter les fragments suivants qui commencent par @ (suite de la valeur)
+                    // mais uniquement jusqu'au prochain fragment qui n'est PAS une sous-action
+                    // En réalité dans OPUS, la valeur du mem.store est tout ce qui suit le nom de variable
+                    // sur la même "commande" — le | suivant commence une nouvelle commande
+                    // SAUF si le fragment suivant commence par @ (c'est la suite de la valeur)
+                    // Ex: "mem.store F @left_3.image file.png" → valeur = "@left_3.image file.png"
+                    // Le @ dans la valeur est partie de la commande stockée
+                    result.Add(part);
+                    i++;
+                }
+                else
+                {
+                    result.Add(part);
+                    i++;
+                }
+            }
+            return result;
         }
 
         private void ExecuteOneAction(string cmd)
@@ -824,13 +952,15 @@ namespace VisualiseurOpusA3
             if (cmd.StartsWith("cpu.tor_off ") && int.TryParse(cmd.Substring(12).Trim(), out int tn2) && tn2 >= 1 && tn2 <= 2)
             { torOutputs[tn2 - 1] = false; UpdateIOLeds(); return; }
 
-            // mem.store <var> [actions]
+            // mem.store <var> [@actions]
             if (cmd.StartsWith("mem.store "))
             {
                 var rest = cmd.Substring(10).Trim().Split(new[] { ' ' }, 2);
                 string varName = rest[0];
-                memory[varName] = rest.Length > 1 ? rest[1] : "";
-                LogMessage($"      💾 mem[{varName}]=\"{memory[varName]}\""); return;
+                // La valeur peut être vide (effacer) ou "@cmd1|cmd2|..."
+                string stored = rest.Length > 1 ? rest[1] : "";
+                memory[varName] = stored;
+                LogMessage($"      💾 mem[{varName}]=\"{stored}\""); return;
             }
             if (cmd.StartsWith("mem.execute "))
             {
@@ -889,28 +1019,51 @@ namespace VisualiseurOpusA3
                 {
                     found = true;
                     bool show = state == "on" || state == "show";
-                    string imgKey = show ? "image:on" : "image:off";
-                    string imgName = zone.GetValueOrDefault(imgKey, "");
-                    if (imgName == "on" || imgName == "off") imgName = "";
+                    bool hide = state == "off" || state == "hide" || string.IsNullOrEmpty(state);
+
+                    string imgName = "";
+                    if (!show && !hide)
+                    {
+                        // state contient directement un chemin d'image (ex: "pmv/pmv_eteint.png")
+                        imgName = state;
+                        show = true;
+                    }
+                    else
+                    {
+                        string imgKey = show ? "image:on" : "image:off";
+                        imgName = zone.GetValueOrDefault(imgKey, "");
+                        if (imgName == "on" || imgName == "off") imgName = "";
+                    }
 
                     if (!string.IsNullOrEmpty(imgName))
                     {
                         var img = LoadImage(imgName);
                         if (img != null)
                         {
-                            img.Stretch = Stretch.Uniform;
-                            if (fe is Border brd) brd.Child = img;
+                            if (fe is Border brd2)
+                            {
+                                if (!double.IsNaN(brd2.Width)) img.Width = brd2.Width;
+                                if (!double.IsNaN(brd2.Height)) img.Height = brd2.Height;
+                                img.Stretch = Stretch.Fill;
+                                brd2.Child = img;
+                            }
                             else if (fe is Grid gr)
                             {
-                                var old = gr.Children.OfType<Image>().FirstOrDefault();
-                                if (old != null) gr.Children.Remove(old);
+                                if (!double.IsNaN(gr.Width)) img.Width = gr.Width;
+                                if (!double.IsNaN(gr.Height)) img.Height = gr.Height;
+                                img.Stretch = Stretch.Fill;
+                                var oldImg = gr.Children.OfType<Image>().FirstOrDefault();
+                                if (oldImg != null) gr.Children.Remove(oldImg);
                                 gr.Children.Insert(0, img);
                             }
                         }
                     }
 
-                    fe.Visibility = (!show && string.IsNullOrEmpty(imgName))
-                        ? Visibility.Collapsed : Visibility.Visible;
+                    if (hide && string.IsNullOrEmpty(imgName))
+                        fe.Visibility = Visibility.Collapsed;
+                    else
+                        fe.Visibility = Visibility.Visible;
+
                     LogMessage($"      [IMG] {zoneName} → {state}");
                     break;
                 }
